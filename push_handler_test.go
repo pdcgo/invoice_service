@@ -317,11 +317,13 @@ func TestInvoicePushHandlerStockProblem(t *testing.T) {
 				assert.NoError(t, db.Create(&db_models.InvTransaction{ID: 30, WarehouseID: 9}).Error)
 				assert.NoError(t, db.Create(&db_models.Product{ID: 5, Name: "X"}).Error)
 				assert.NoError(t, db.Create(&db_models.Sku{ID: "sku1", TeamID: 2, ProductID: 5}).Error)
-				assert.NoError(t, db.Create(&db_models.InvTxItem{ID: 50, SkuID: "sku1", Total: 40}).Error)
-				assert.NoError(t, db.Create(&db_models.InvTxItem{ID: 51, SkuID: "sku1", Total: 99}).Error)
+				// line 50 holds 5 units at 20 (total 100) but only 2 went missing, so the
+				// charge is the problem's own quantity (2 x 20), not the whole line total.
+				assert.NoError(t, db.Create(&db_models.InvTxItem{ID: 50, SkuID: "sku1", Count: 5, Price: 20, Total: 100}).Error)
+				assert.NoError(t, db.Create(&db_models.InvTxItem{ID: 51, SkuID: "sku1", Count: 3, Price: 33, Total: 99}).Error)
 				// warehouse-side loss (posts) + shipping-side loss (filtered out).
-				assert.NoError(t, db.Create(&testInvItemProblem{TxID: 30, TxItemID: 50, ProblemType: "lost_w"}).Error)
-				assert.NoError(t, db.Create(&testInvItemProblem{TxID: 30, TxItemID: 51, ProblemType: "lost_s"}).Error)
+				assert.NoError(t, db.Create(&testInvItemProblem{TxID: 30, TxItemID: 50, ProblemType: "lost_w", Count: 2}).Error)
+				assert.NoError(t, db.Create(&testInvItemProblem{TxID: 30, TxItemID: 51, ProblemType: "lost_s", Count: 3}).Error)
 
 				projectCfg := &san_config.ProjectConfig{ProjectID: "test"}
 				handler := invoice_service.NewInvoicePushHandler(db, projectCfg)
@@ -357,6 +359,70 @@ func TestInvoicePushHandlerStockProblem(t *testing.T) {
 				var probLog invoice_models.BalanceChangeLog
 				assert.NoError(t, db.Where("team_id = ? AND for_team_id = ?", uint64(2), uint64(9)).First(&probLog).Error)
 				assert.Equal(t, stockProblem, probLog.ChangeType)
+
+				logCount := func() int64 {
+					var n int64
+					assert.NoError(t, db.Model(&invoice_models.BalanceChangeLog{}).Count(&n).Error)
+					return n
+				}
+				// foundBack seeds the inbound transaction the legacy resolution creates for
+				// a recovery (its items carry count * the original problem price) and pushes
+				// the matching event.
+				foundBack := func(txID, itemID uint, count int) {
+					assert.NoError(t, db.Create(&db_models.InvTransaction{ID: txID, TeamID: 2, WarehouseID: 9}).Error)
+					assert.NoError(t, db.Create(&db_models.InvTxItem{
+						ID:               itemID,
+						InvTransactionID: txID,
+						SkuID:            "sku1",
+						Count:            count,
+						Price:            20,
+						Total:            float64(count) * 20,
+					}).Error)
+
+					msg := event_source_mock.NewMockEvent(t, &warehouse_iface.StockEvent{
+						Data: &warehouse_iface.StockEvent_StockFoundBack{
+							StockFoundBack: &warehouse_iface.StockFoundBack{TransactionId: uint64(txID)},
+						},
+					})
+					msg.Subscription = projectCfg.PubsubSubscriberPath("invoice-stock-sub")
+					assert.NoError(t, handler(t.Context(), msg))
+				}
+
+				t.Run("found back credits the recovered units", func(t *testing.T) {
+					// 1 of the 2 lost units turns up: 20 of the 40 debt is given back.
+					foundBack(31, 60, 1)
+
+					rcv, _ := balanceOf(2, 9, receivable)
+					assert.Equal(t, float64(20), rcv.Balance)
+					pyb, _ := balanceOf(9, 2, payable)
+					assert.Equal(t, float64(-20), pyb.Balance)
+					assert.Equal(t, int64(4), logCount())
+
+					var fbLog invoice_models.BalanceChangeLog
+					assert.NoError(t, db.Where("team_id = ? AND for_team_id = ?", uint64(9), uint64(2)).Order("id desc").First(&fbLog).Error)
+					assert.Equal(t, stockProblem, fbLog.ChangeType)
+					assert.Equal(t, float64(20), fbLog.ChangeAmount)
+				})
+
+				t.Run("found back beyond the outstanding debt is capped", func(t *testing.T) {
+					// 3 units recovered (worth 60) but only 20 is still owed — the legacy
+					// resolution also recovers problem types this ledger never charged.
+					foundBack(32, 61, 3)
+
+					rcv, _ := balanceOf(2, 9, receivable)
+					assert.Equal(t, float64(0), rcv.Balance)
+					pyb, _ := balanceOf(9, 2, payable)
+					assert.Equal(t, float64(0), pyb.Balance)
+					assert.Equal(t, int64(6), logCount())
+				})
+
+				t.Run("found back with nothing outstanding posts nothing", func(t *testing.T) {
+					foundBack(33, 62, 1)
+
+					rcv, _ := balanceOf(2, 9, receivable)
+					assert.Equal(t, float64(0), rcv.Balance)
+					assert.Equal(t, int64(6), logCount())
+				})
 			})
 		},
 	)

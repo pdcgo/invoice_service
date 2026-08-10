@@ -78,11 +78,9 @@ func NewInvoicePushHandler(
 				case *warehouse_iface.StockEvent_StockProblem:
 					sp := data.StockProblem
 					return postProblemStockBalance(tx, sp.TransactionId, time.Now())
-
-					// schema for foundback unsupproted
-					// case *warehouse_iface.StockEvent_StockFoundBack:
-					// 	debugtool.LogJson(data)
-					// 	return errors.New("unimplemented")
+				case *warehouse_iface.StockEvent_StockFoundBack:
+					fb := data.StockFoundBack
+					return postFoundBackBalance(tx, fb.TransactionId, time.Now())
 				}
 
 			}
@@ -101,8 +99,8 @@ type ProblemStock struct {
 
 // postProblemStockBalance posts a STOCK_PROBLEM double entry for each warehouse-side
 // lost/broken item of a transaction: the warehouse (team_id) owes the product team
-// (for_team_id) the value of the lost/broken stock. It is forward-only — recovery
-// (StockFoundBack) is handled separately.
+// (for_team_id) the value of the lost/broken stock. Recovery of that stock is credited
+// back by postFoundBackBalance on StockFoundBack.
 func postProblemStockBalance(tx *gorm.DB, transactionId uint64, now time.Time) error {
 	items, err := getProblemStock(tx, transactionId)
 	if err != nil {
@@ -130,7 +128,12 @@ func postProblemStockBalance(tx *gorm.DB, transactionId uint64, now time.Time) e
 
 // getProblemStock returns the warehouse-side problem items (lost/broken at the
 // warehouse) of an inv transaction: the warehouse that holds the stock (team_id),
-// the line value (amount), the product-owning team (for_team_id) and product name.
+// the problem value (amount), the product-owning team (for_team_id) and product name.
+//
+// The amount is the problem's own quantity priced at the line's unit price
+// (iip.count * iti.price), not the whole line total: a line may carry more units than
+// went missing, and recovery (StockFoundBack) credits back per unit, so charging the
+// line total would leave the pair permanently in debt after a full recovery.
 func getProblemStock(tx *gorm.DB, transactionId uint64) ([]*ProblemStock, error) {
 	items := []*ProblemStock{}
 	err := tx.
@@ -143,6 +146,97 @@ func getProblemStock(tx *gorm.DB, transactionId uint64) ([]*ProblemStock, error)
 		Where("iip.tx_id = ?", transactionId).
 		Select([]string{
 			"it.warehouse_id as team_id",
+			"iip.count * iti.price as amount",
+			"s.team_id as for_team_id",
+			"p.name as product_name",
+		}).
+		Find(&items).
+		Error
+	if err != nil {
+		return nil, err
+	}
+	return items, nil
+}
+
+type FoundBackStock struct {
+	TeamID      uint64
+	Amount      float64
+	ForTeamID   uint64
+	ProductName string
+}
+
+// postFoundBackBalance credits back the STOCK_PROBLEM debt for stock that turned up
+// again. The event carries the *inbound* transaction the legacy resolution creates for
+// the recovery, whose items already hold count * the original problem price — exactly the
+// value to give back to the warehouse (team_id), mirroring postProblemStockBalance.
+//
+// The credit is capped by the pair's outstanding stock-problem exposure: the legacy
+// resolution also recovers `disaster` and `sample` problems, which are never charged
+// here, so an uncapped credit would push the pair's stock-problem balance negative.
+func postFoundBackBalance(tx *gorm.DB, transactionId uint64, now time.Time) error {
+	items, err := getFoundBackStock(tx, transactionId)
+	if err != nil {
+		return err
+	}
+
+	// Credit left per (product team, warehouse) pair; resolved on first use, then drawn
+	// down so several items of one transaction share the same exposure.
+	creditLeft := map[[2]uint64]float64{}
+	for _, item := range items {
+		// skip degenerate rows so a bad row isn't a poison message.
+		if item.TeamID == 0 || item.ForTeamID == 0 || item.TeamID == item.ForTeamID || item.Amount <= 0 {
+			continue
+		}
+
+		pair := [2]uint64{item.ForTeamID, item.TeamID}
+		left, resolved := creditLeft[pair]
+		if !resolved {
+			left, err = stockProblemExposure(tx, item.ForTeamID, item.TeamID)
+			if err != nil {
+				return err
+			}
+		}
+		if left <= 0 {
+			creditLeft[pair] = 0
+			continue
+		}
+
+		amount := item.Amount
+		if amount > left {
+			amount = left
+		}
+		creditLeft[pair] = left - amount
+
+		note := fmt.Sprintf("found back tx %d %s", transactionId, item.ProductName)
+		// Mirror of the problem post: the warehouse (team_id) settles what it owed the
+		// product team (for_team_id), so the legs swap and the balance type flips.
+		err = invoice_v2.PostBalanceLog(
+			tx, item.TeamID, item.ForTeamID,
+			invoice_iface.BalanceChangeType_BALANCE_CHANGE_TYPE_STOCK_PROBLEM,
+			amount, invoice_iface.BalanceType_BALANCE_TYPE_PAYABLE,
+			note, 0, now,
+		)
+		if err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// getFoundBackStock returns the recovered items of a found-back inbound transaction: the
+// warehouse that holds the stock (team_id), the recovered value (amount, stored as
+// count * price by the legacy inbound writer), the product-owning team (for_team_id) and
+// the product name. Shapes its result like getProblemStock so both post the same way.
+func getFoundBackStock(tx *gorm.DB, transactionId uint64) ([]*FoundBackStock, error) {
+	items := []*FoundBackStock{}
+	err := tx.
+		Table("inv_tx_items iti").
+		Joins("left join inv_transactions it on it.id = iti.inv_transaction_id").
+		Joins("left join skus s on s.id = iti.sku_id").
+		Joins("left join products p on p.id = s.product_id").
+		Where("iti.inv_transaction_id = ?", transactionId).
+		Select([]string{
+			"it.warehouse_id as team_id",
 			"iti.total as amount",
 			"s.team_id as for_team_id",
 			"p.name as product_name",
@@ -153,6 +247,26 @@ func getProblemStock(tx *gorm.DB, transactionId uint64) ([]*ProblemStock, error)
 		return nil, err
 	}
 	return items, nil
+}
+
+// stockProblemExposure returns how much stock-problem debt the warehouse still owes the
+// product team: the net of every STOCK_PROBLEM charge and found-back credit posted on
+// their RECEIVABLE account. Zero means nothing left to give back.
+func stockProblemExposure(tx *gorm.DB, productTeamID, warehouseID uint64) (float64, error) {
+	var exposure float64
+	err := tx.
+		Model(&invoice_models.BalanceChangeLog{}).
+		Where("team_id = ?", productTeamID).
+		Where("for_team_id = ?", warehouseID).
+		Where("balance_type = ?", invoice_iface.BalanceType_BALANCE_TYPE_RECEIVABLE).
+		Where("change_type = ?", invoice_iface.BalanceChangeType_BALANCE_CHANGE_TYPE_STOCK_PROBLEM).
+		Select("COALESCE(SUM(change_amount), 0)").
+		Scan(&exposure).
+		Error
+	if err != nil {
+		return 0, err
+	}
+	return exposure, nil
 }
 
 type CodFee struct {
