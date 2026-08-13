@@ -35,6 +35,7 @@ func TestInvoicePushHandlerExactlyOnce(t *testing.T) {
 					&invoice_models.TeamBalance{},
 					&invoice_models.BalanceChangeLog{},
 					&invoice_models.TeamBalanceDailyLog{},
+					&invoice_models.BalanceChangeRestockSource{},
 					&invoice_models.InvoiceExactlyOnceLog{},
 				))
 

@@ -61,6 +61,24 @@ type BalanceChangeBrokenSource struct {
 	CreatedAt          time.Time `gorm:"not null"`
 }
 
+// BalanceChangeFoundBackSource attributes a BalanceChangeLog leg to stock that turned
+// up again (stock_found_back). ProblemTxID is the transaction whose debt the credit
+// settles — the same id the matching BalanceChangeBrokenSource carries, and what
+// outstanding exposure is summed on, so both tables must be read together.
+//
+// RecoveryTxID / RecoveryTxItemID are the adjustment-in transaction and line the legacy
+// resolution created. There is deliberately no problem tx item id: the resolution builds
+// fresh inbound items and drops the link back to the problem line.
+type BalanceChangeFoundBackSource struct {
+	BalanceChangeLogID uint64    `gorm:"primaryKey"`
+	ProblemTxID        uint64    `gorm:"index;not null"`
+	RecoveryTxID       uint64    `gorm:"index;not null"`
+	RecoveryTxItemID   uint64    // 0 when the recovered line is unknown
+	TeamID             uint64    `gorm:"not null"`
+	WarehouseID        uint64    `gorm:"index;not null"`
+	CreatedAt          time.Time `gorm:"not null"`
+}
+
 type TeamBalance struct {
 	ID                   uint64                    `gorm:"primaryKey"`
 	TeamID               uint64                    `gorm:"index;not null"`

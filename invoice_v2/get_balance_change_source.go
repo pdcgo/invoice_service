@@ -82,6 +82,32 @@ func (s *invoiceServiceImpl) GetBalanceChangeSource(
 			Broken: &invoice_iface.BalanceChangeBrokenSourceData{Items: items},
 		}
 
+	case *invoice_iface.GetBalanceChangeSourceRequest_FoundBack:
+		query := teamScopedSource(db.Model(&invoice_models.BalanceChangeFoundBackSource{}), teamID)
+		// The oneof guarantees exactly one of the two is set.
+		if problemTxID := src.FoundBack.GetProblemTxId(); problemTxID != 0 {
+			query = query.Where("problem_tx_id = ?", problemTxID)
+		} else {
+			query = query.Where("recovery_tx_id = ?", src.FoundBack.GetRecoveryTxId())
+		}
+
+		rows := []invoice_models.BalanceChangeFoundBackSource{}
+		err := query.
+			Order("balance_change_log_id ASC").
+			Find(&rows).
+			Error
+		if err != nil {
+			return nil, err
+		}
+
+		items := make([]*invoice_iface.BalanceChangeFoundBackSourceItem, 0, len(rows))
+		for i := range rows {
+			items = append(items, toFoundBackSourceItem(&rows[i]))
+		}
+		result.Data = &invoice_iface.GetBalanceChangeSourceResponse_FoundBack{
+			FoundBack: &invoice_iface.BalanceChangeFoundBackSourceData{Items: items},
+		}
+
 	default:
 		return nil, connect.NewError(connect.CodeInvalidArgument, errors.New("source_type is required"))
 	}
@@ -127,6 +153,18 @@ func toBrokenSourceItem(row *invoice_models.BalanceChangeBrokenSource) *invoice_
 		BalanceChangeLogId: row.BalanceChangeLogID,
 		TxId:               row.TxID,
 		TxItemId:           row.TxItemID,
+		TeamId:             row.TeamID,
+		WarehouseId:        row.WarehouseID,
+		CreatedAt:          timestamppb.New(row.CreatedAt),
+	}
+}
+
+func toFoundBackSourceItem(row *invoice_models.BalanceChangeFoundBackSource) *invoice_iface.BalanceChangeFoundBackSourceItem {
+	return &invoice_iface.BalanceChangeFoundBackSourceItem{
+		BalanceChangeLogId: row.BalanceChangeLogID,
+		ProblemTxId:        row.ProblemTxID,
+		RecoveryTxId:       row.RecoveryTxID,
+		RecoveryTxItemId:   row.RecoveryTxItemID,
 		TeamId:             row.TeamID,
 		WarehouseId:        row.WarehouseID,
 		CreatedAt:          timestamppb.New(row.CreatedAt),

@@ -94,6 +94,7 @@ type ProblemStock struct {
 	TeamID      uint64
 	Amount      float64
 	ForTeamID   uint64
+	TxItemID    uint64
 	ProductName string
 }
 
@@ -119,6 +120,12 @@ func postProblemStockBalance(tx *gorm.DB, transactionId uint64, now time.Time) e
 			invoice_iface.BalanceChangeType_BALANCE_CHANGE_TYPE_STOCK_PROBLEM,
 			item.Amount, invoice_iface.BalanceType_BALANCE_TYPE_RECEIVABLE,
 			note, 0, now,
+			&invoice_v2.BrokenSource{
+				TxID:        transactionId,
+				TxItemID:    item.TxItemID,
+				TeamID:      item.ForTeamID, // product-owning team, the party that is owed
+				WarehouseID: item.TeamID,
+			},
 		); err != nil {
 			return err
 		}
@@ -148,6 +155,7 @@ func getProblemStock(tx *gorm.DB, transactionId uint64) ([]*ProblemStock, error)
 			"it.warehouse_id as team_id",
 			"iip.count * iti.price as amount",
 			"s.team_id as for_team_id",
+			"iip.tx_item_id",
 			"p.name as product_name",
 		}).
 		Find(&items).
@@ -162,6 +170,7 @@ type FoundBackStock struct {
 	TeamID      uint64
 	Amount      float64
 	ForTeamID   uint64
+	TxItemID    uint64 // the recovery's own inbound line, not the problem's
 	ProductName string
 }
 
@@ -170,18 +179,23 @@ type FoundBackStock struct {
 // the recovery, whose items already hold count * the original problem price — exactly the
 // value to give back to the warehouse (team_id), mirroring postProblemStockBalance.
 //
-// The credit is capped by the pair's outstanding stock-problem exposure: the legacy
-// resolution also recovers `disaster` and `sample` problems, which are never charged
-// here, so an uncapped credit would push the pair's stock-problem balance negative.
+// The credit is drawn from the debt the resolved problem transactions actually created
+// (see foundBackBudget), so it can neither erase another transaction's debt nor exceed
+// what was charged — the legacy resolution also recovers `disaster` and `sample`
+// problems, which are never charged here.
 func postFoundBackBalance(tx *gorm.DB, transactionId uint64, now time.Time) error {
 	items, err := getFoundBackStock(tx, transactionId)
 	if err != nil {
 		return err
 	}
+	problemTxIDs, err := getFoundBackProblemTx(tx, transactionId)
+	if err != nil {
+		return err
+	}
 
-	// Credit left per (product team, warehouse) pair; resolved on first use, then drawn
-	// down so several items of one transaction share the same exposure.
-	creditLeft := map[[2]uint64]float64{}
+	// Creditable debt per (product team, warehouse) pair; resolved on first use, then
+	// drawn down so several recovered items of one transaction share one budget.
+	budgets := map[[2]uint64]*foundBackBudget{}
 	for _, item := range items {
 		// skip degenerate rows so a bad row isn't a poison message.
 		if item.TeamID == 0 || item.ForTeamID == 0 || item.TeamID == item.ForTeamID || item.Amount <= 0 {
@@ -189,38 +203,206 @@ func postFoundBackBalance(tx *gorm.DB, transactionId uint64, now time.Time) erro
 		}
 
 		pair := [2]uint64{item.ForTeamID, item.TeamID}
-		left, resolved := creditLeft[pair]
-		if !resolved {
-			left, err = stockProblemExposure(tx, item.ForTeamID, item.TeamID)
+		budget := budgets[pair]
+		if budget == nil {
+			budget, err = newFoundBackBudget(tx, item.ForTeamID, item.TeamID, problemTxIDs)
+			if err != nil {
+				return err
+			}
+			budgets[pair] = budget
+		}
+
+		note := fmt.Sprintf("found back tx %d %s", transactionId, item.ProductName)
+		for _, credit := range budget.draw(item.Amount) {
+			// The credit points back at the PROBLEM transaction, not at this recovery, so
+			// a problem's charge and its credit join together and net out.
+			var src []invoice_v2.LedgerSource
+			if credit.problemTxID != 0 {
+				src = append(src, &invoice_v2.FoundBackSource{
+					ProblemTxID:      credit.problemTxID,
+					RecoveryTxID:     transactionId,
+					RecoveryTxItemID: item.TxItemID,
+					TeamID:           item.ForTeamID,
+					WarehouseID:      item.TeamID,
+				})
+			}
+			// Mirror of the problem post: the warehouse (team_id) settles what it owed the
+			// product team (for_team_id), so the legs swap and the balance type flips.
+			err = invoice_v2.PostBalanceLog(
+				tx, item.TeamID, item.ForTeamID,
+				invoice_iface.BalanceChangeType_BALANCE_CHANGE_TYPE_STOCK_FOUND_BACK,
+				credit.amount, invoice_iface.BalanceType_BALANCE_TYPE_PAYABLE,
+				note, 0, now,
+				src...,
+			)
 			if err != nil {
 				return err
 			}
 		}
-		if left <= 0 {
-			creditLeft[pair] = 0
-			continue
-		}
-
-		amount := item.Amount
-		if amount > left {
-			amount = left
-		}
-		creditLeft[pair] = left - amount
-
-		note := fmt.Sprintf("found back tx %d %s", transactionId, item.ProductName)
-		// Mirror of the problem post: the warehouse (team_id) settles what it owed the
-		// product team (for_team_id), so the legs swap and the balance type flips.
-		err = invoice_v2.PostBalanceLog(
-			tx, item.TeamID, item.ForTeamID,
-			invoice_iface.BalanceChangeType_BALANCE_CHANGE_TYPE_STOCK_PROBLEM,
-			amount, invoice_iface.BalanceType_BALANCE_TYPE_PAYABLE,
-			note, 0, now,
-		)
-		if err != nil {
-			return err
-		}
 	}
 	return nil
+}
+
+// foundBackCredit is one slice of a recovery's credit, charged back against the problem
+// transaction whose debt it settles.
+type foundBackCredit struct {
+	problemTxID uint64
+	amount      float64
+}
+
+// foundBackBudget is how much stock-problem debt a (product team, warehouse) pair may
+// still give back, bucketed by the problem transaction that charged it.
+type foundBackBudget struct {
+	txIDs      []uint64           // problem transactions with debt left, in resolution order
+	byTx       map[uint64]float64 // outstanding attributed debt per problem transaction
+	unattached float64            // pair-wide fallback, see newFoundBackBudget
+	fallbackTx uint64
+}
+
+// newFoundBackBudget resolves what the pair may still be credited. It prefers debt
+// attributed to the problem transactions this recovery resolves; when none of them has
+// attributed debt left it falls back to the pair's whole stock-problem balance, because
+// legs posted before source rows existed carry no attribution and would otherwise make
+// an old problem's recovery credit nothing at all.
+func newFoundBackBudget(
+	tx *gorm.DB,
+	productTeamID, warehouseID uint64,
+	problemTxIDs []uint64,
+) (*foundBackBudget, error) {
+	budget := &foundBackBudget{byTx: map[uint64]float64{}}
+
+	if len(problemTxIDs) > 0 {
+		budget.fallbackTx = problemTxIDs[0]
+		attributed, err := attributedProblemExposure(tx, productTeamID, warehouseID, problemTxIDs)
+		if err != nil {
+			return nil, err
+		}
+		for _, txID := range problemTxIDs {
+			if attributed[txID] > 0 {
+				budget.txIDs = append(budget.txIDs, txID)
+				budget.byTx[txID] = attributed[txID]
+			}
+		}
+	}
+	if len(budget.txIDs) > 0 {
+		return budget, nil
+	}
+
+	pairExposure, err := stockProblemExposure(tx, productTeamID, warehouseID)
+	if err != nil {
+		return nil, err
+	}
+	budget.unattached = pairExposure
+	return budget, nil
+}
+
+// draw takes up to amount out of the budget, returning the slices it came from — nothing
+// once the budget is exhausted, which is what caps a recovery to what was charged.
+func (b *foundBackBudget) draw(amount float64) []foundBackCredit {
+	credits := []foundBackCredit{}
+	for _, txID := range b.txIDs {
+		if amount <= 0 {
+			break
+		}
+		left := b.byTx[txID]
+		if left <= 0 {
+			continue
+		}
+		take := amount
+		if take > left {
+			take = left
+		}
+		b.byTx[txID] = left - take
+		amount -= take
+		credits = append(credits, foundBackCredit{problemTxID: txID, amount: take})
+	}
+	if amount > 0 && b.unattached > 0 {
+		take := amount
+		if take > b.unattached {
+			take = b.unattached
+		}
+		b.unattached -= take
+		credits = append(credits, foundBackCredit{problemTxID: b.fallbackTx, amount: take})
+	}
+	return credits
+}
+
+// getFoundBackProblemTx returns the problem transactions a recovery resolves. The legacy
+// resolution links them to the inbound transaction it creates (inv_resolutions.in_tx_id),
+// which is the id the StockFoundBack event carries.
+func getFoundBackProblemTx(tx *gorm.DB, foundBackTxID uint64) ([]uint64, error) {
+	ids := []uint64{}
+	err := tx.
+		Table("inv_resolutions").
+		Where("in_tx_id = ?", foundBackTxID).
+		Where("inv_resolution_type = ?", "founded").
+		Order("tx_id ASC").
+		Pluck("tx_id", &ids).
+		Error
+	if err != nil {
+		return nil, err
+	}
+	return ids, nil
+}
+
+type problemTxExposure struct {
+	TxID     uint64
+	Exposure float64
+}
+
+// attributedProblemExposure returns, per problem transaction, the stock-problem debt the
+// warehouse still owes the product team — each transaction's charges netted against the
+// found-back credits already given for it.
+//
+// Charges and credits live in different source tables and carry different change types,
+// so both arms are required: reading only the charge side would leave exposure permanently
+// at its original value and let the same stock be credited back more than once.
+func attributedProblemExposure(
+	tx *gorm.DB,
+	productTeamID, warehouseID uint64,
+	problemTxIDs []uint64,
+) (map[uint64]float64, error) {
+	const query = `
+SELECT tx_id, COALESCE(SUM(amount), 0) AS exposure
+FROM (
+    SELECT s.tx_id AS tx_id, l.change_amount AS amount
+    FROM balance_change_logs l
+    JOIN balance_change_broken_sources s ON s.balance_change_log_id = l.id
+    WHERE l.team_id = ? AND l.for_team_id = ?
+      AND l.balance_type = ? AND l.change_type = ?
+      AND s.tx_id IN ?
+    UNION ALL
+    SELECT f.problem_tx_id AS tx_id, l.change_amount AS amount
+    FROM balance_change_logs l
+    JOIN balance_change_found_back_sources f ON f.balance_change_log_id = l.id
+    WHERE l.team_id = ? AND l.for_team_id = ?
+      AND l.balance_type = ? AND l.change_type = ?
+      AND f.problem_tx_id IN ?
+) legs
+GROUP BY tx_id`
+
+	receivable := invoice_iface.BalanceType_BALANCE_TYPE_RECEIVABLE
+	rows := []*problemTxExposure{}
+	err := tx.
+		Raw(query,
+			productTeamID, warehouseID,
+			receivable, invoice_iface.BalanceChangeType_BALANCE_CHANGE_TYPE_STOCK_PROBLEM,
+			problemTxIDs,
+			productTeamID, warehouseID,
+			receivable, invoice_iface.BalanceChangeType_BALANCE_CHANGE_TYPE_STOCK_FOUND_BACK,
+			problemTxIDs,
+		).
+		Scan(&rows).
+		Error
+	if err != nil {
+		return nil, err
+	}
+
+	exposure := map[uint64]float64{}
+	for _, row := range rows {
+		exposure[row.TxID] = row.Exposure
+	}
+	return exposure, nil
 }
 
 // getFoundBackStock returns the recovered items of a found-back inbound transaction: the
@@ -239,6 +421,7 @@ func getFoundBackStock(tx *gorm.DB, transactionId uint64) ([]*FoundBackStock, er
 			"it.warehouse_id as team_id",
 			"iti.total as amount",
 			"s.team_id as for_team_id",
+			"iti.id as tx_item_id",
 			"p.name as product_name",
 		}).
 		Find(&items).
@@ -250,8 +433,10 @@ func getFoundBackStock(tx *gorm.DB, transactionId uint64) ([]*FoundBackStock, er
 }
 
 // stockProblemExposure returns how much stock-problem debt the warehouse still owes the
-// product team: the net of every STOCK_PROBLEM charge and found-back credit posted on
-// their RECEIVABLE account. Zero means nothing left to give back.
+// product team: the net of every STOCK_PROBLEM charge and STOCK_FOUND_BACK credit posted
+// on their RECEIVABLE account. Zero means nothing left to give back.
+//
+// Both change types are required — counting only charges would never let this fall.
 func stockProblemExposure(tx *gorm.DB, productTeamID, warehouseID uint64) (float64, error) {
 	var exposure float64
 	err := tx.
@@ -259,7 +444,10 @@ func stockProblemExposure(tx *gorm.DB, productTeamID, warehouseID uint64) (float
 		Where("team_id = ?", productTeamID).
 		Where("for_team_id = ?", warehouseID).
 		Where("balance_type = ?", invoice_iface.BalanceType_BALANCE_TYPE_RECEIVABLE).
-		Where("change_type = ?", invoice_iface.BalanceChangeType_BALANCE_CHANGE_TYPE_STOCK_PROBLEM).
+		Where("change_type IN ?", []invoice_iface.BalanceChangeType{
+			invoice_iface.BalanceChangeType_BALANCE_CHANGE_TYPE_STOCK_PROBLEM,
+			invoice_iface.BalanceChangeType_BALANCE_CHANGE_TYPE_STOCK_FOUND_BACK,
+		}).
 		Select("COALESCE(SUM(change_amount), 0)").
 		Scan(&exposure).
 		Error
@@ -295,6 +483,11 @@ func postCodFeeBalance(tx *gorm.DB, transactionId float64, now time.Time) error 
 		invoice_iface.BalanceChangeType_BALANCE_CHANGE_TYPE_COD_FEE,
 		info.CodFee, invoice_iface.BalanceType_BALANCE_TYPE_RECEIVABLE,
 		note, 0, now,
+		&invoice_v2.RestockSource{
+			TxID:        uint64(transactionId),
+			TeamID:      info.TeamID, // the team charged the fee, constant across legs
+			WarehouseID: info.ForTeamID,
+		},
 	)
 }
 
@@ -361,7 +554,8 @@ func postCrossOrderBalance(tx *gorm.DB, orderID uint64, reverse bool, now time.T
 			&invoice_v2.OrderSource{
 				OrderSystem: invoice_iface.OrderSystem_ORDER_SYSTEM_LEGACY,
 				OrderID:     orderID,
-				TeamID:      item.TeamID, // ordering team, constant on create + reverse
+				OrderItemID: item.OrderItemID, // the cross line this fee is charged for
+				TeamID:      item.TeamID,      // ordering team, constant on create + reverse
 				WarehouseID: item.WarehouseID,
 			},
 		); err != nil {
@@ -382,6 +576,7 @@ type ProductCrossItem struct {
 	ProductTeamID   uint64
 	WarehouseID     uint64
 	CreatedByID     uint64
+	OrderItemID     uint64
 	OrderExternalID string
 	ProductName     string
 	Count           int
@@ -405,6 +600,7 @@ func getProductCrossItem(tx *gorm.DB, orderID uint64) ([]*ProductCrossItem, erro
 			"o.order_ref_id as order_external_id",
 			"p.team_id as product_team_id",
 			"it.warehouse_id",
+			"oi.id as order_item_id",
 			"oi.count",
 			"oi.total",
 			"oi.product_name",

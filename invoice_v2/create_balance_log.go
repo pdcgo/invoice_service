@@ -44,24 +44,12 @@ func (s *invoiceServiceImpl) CreateBalanceLog(
 	return connect.NewResponse(&invoice_iface.CreateBalanceLogResponse{}), nil
 }
 
-// OrderSource attributes the posted ledger legs to the order that caused them
-// (order-driven fees). When passed, both the primary and mirror legs get a
-// BalanceChangeOrderSource row keyed by their balance_change_log id. OrderSystem
-// disambiguates the legacy vs v3 order id-space. TeamID is the canonical ordering
-// team (constant across legs and create/cancel), not the leg's own team.
-type OrderSource struct {
-	OrderSystem invoice_iface.OrderSystem
-	OrderID     uint64
-	TeamID      uint64
-	WarehouseID uint64
-}
-
 // PostBalanceLog validates and posts a double-entry balance change within the
 // caller's transaction. It is the reusable core of the CreateBalanceLog RPC, so
 // it can be composed into any db.Transaction scope (e.g. event/push handlers).
 // It takes createdByID/now as params (no ctx identity lookup) so non-RPC callers
-// can supply a system id and their own clock. An optional OrderSource attaches
-// order attribution to both ledger legs.
+// can supply a system id and their own clock. An optional LedgerSource attaches
+// cause attribution to both ledger legs (see balance_source.go).
 func PostBalanceLog(
 	tx *gorm.DB,
 	teamID, forTeamID uint64,
@@ -71,7 +59,7 @@ func PostBalanceLog(
 	note string,
 	createdByID uint64,
 	now time.Time,
-	src ...*OrderSource,
+	src ...LedgerSource,
 ) error {
 	if teamID == 0 || forTeamID == 0 {
 		return connect.NewError(connect.CodeInvalidArgument, errors.New("team_id and for_team_id are required"))
@@ -88,11 +76,11 @@ func PostBalanceLog(
 	if _, err := oppositeBalance(balanceType); err != nil {
 		return connect.NewError(connect.CodeInvalidArgument, err)
 	}
-	var orderSource *OrderSource
+	var source LedgerSource
 	if len(src) > 0 {
-		orderSource = src[0]
+		source = src[0]
 	}
-	return postDoubleEntry(tx, teamID, forTeamID, balanceType, changeType, changeAmount, note, createdByID, now, orderSource)
+	return postDoubleEntry(tx, teamID, forTeamID, balanceType, changeType, changeAmount, note, createdByID, now, source)
 }
 
 // postDoubleEntry posts a signed-mirror double entry for the (teamID, forTeamID)
@@ -107,7 +95,7 @@ func postDoubleEntry(
 	note string,
 	createdByID uint64,
 	now time.Time,
-	src *OrderSource,
+	src LedgerSource,
 ) error {
 	counterType, err := oppositeBalance(bt)
 	if err != nil {
@@ -131,7 +119,7 @@ func postEntry(
 	note string,
 	createdByID uint64,
 	now time.Time,
-	src *OrderSource,
+	src LedgerSource,
 ) error {
 	bal, err := lockOrCreateBalance(tx, teamID, forTeamID, bt, now)
 	if err != nil {
@@ -165,18 +153,11 @@ func postEntry(
 		return err
 	}
 
-	// Attach order attribution to this leg (both legs of a double entry carry the
-	// same OrderSource, so the order's full create+reverse fee history is queryable).
+	// Attach cause attribution to this leg (both legs of a double entry carry the same
+	// source, so a post's full create+reverse history is queryable by its cause).
 	if src != nil {
-		source := invoice_models.BalanceChangeOrderSource{
-			BalanceChangeLogID: logEntry.ID,
-			OrderSystem:        src.OrderSystem,
-			OrderID:            src.OrderID,
-			TeamID:             src.TeamID,
-			WarehouseID:        src.WarehouseID,
-			CreatedAt:          now,
-		}
-		if err := tx.Create(&source).Error; err != nil {
+		err = src.attach(tx, logEntry.ID, now)
+		if err != nil {
 			return err
 		}
 	}

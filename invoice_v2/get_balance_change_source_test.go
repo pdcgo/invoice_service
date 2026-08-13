@@ -27,6 +27,7 @@ func SeedBalanceChangeSources(scenario *moretest_mock.DbScenario) moretest.Setup
 					&invoice_models.BalanceChangeOrderSource{},
 					&invoice_models.BalanceChangeRestockSource{},
 					&invoice_models.BalanceChangeBrokenSource{},
+					&invoice_models.BalanceChangeFoundBackSource{},
 				))
 
 				legacy := invoice_iface.OrderSystem_ORDER_SYSTEM_LEGACY
@@ -41,6 +42,7 @@ func SeedBalanceChangeSources(scenario *moretest_mock.DbScenario) moretest.Setup
 					{ID: 3, TeamID: 4, ForTeamID: 5}, {ID: 4, TeamID: 3, ForTeamID: 5},
 					{ID: 10, TeamID: 3, ForTeamID: 5}, {ID: 11, TeamID: 3, ForTeamID: 5},
 					{ID: 12, TeamID: 3, ForTeamID: 5}, {ID: 20, TeamID: 3, ForTeamID: 5},
+					{ID: 21, TeamID: 3, ForTeamID: 5},
 					{ID: 30, TeamID: 3, ForTeamID: 5},
 				}).Error)
 
@@ -59,6 +61,11 @@ func SeedBalanceChangeSources(scenario *moretest_mock.DbScenario) moretest.Setup
 
 				assert.NoError(t, tx.Create(&[]invoice_models.BalanceChangeBrokenSource{
 					{BalanceChangeLogID: 20, TxID: 900, TxItemID: 55, TeamID: 3, WarehouseID: 9},
+				}).Error)
+
+				// the credit for that same problem tx 900, recovered by adj_in tx 950.
+				assert.NoError(t, tx.Create(&[]invoice_models.BalanceChangeFoundBackSource{
+					{BalanceChangeLogID: 21, ProblemTxID: 900, RecoveryTxID: 950, RecoveryTxItemID: 77, TeamID: 3, WarehouseID: 9},
 				}).Error)
 
 				handler(tx)
@@ -152,6 +159,36 @@ func TestGetBalanceChangeSource(t *testing.T) {
 					assert.Nil(t, msg.GetRestock())
 				})
 
+				t.Run("found back is queryable by the problem tx it settles", func(t *testing.T) {
+					msg := get(&invoice_iface.GetBalanceChangeSourceRequest{
+						SourceType: &invoice_iface.GetBalanceChangeSourceRequest_FoundBack{
+							FoundBack: &invoice_iface.BalanceChangeFoundBackSourceType{
+								By: &invoice_iface.BalanceChangeFoundBackSourceType_ProblemTxId{ProblemTxId: 900},
+							},
+						},
+					})
+					items := msg.GetFoundBack().GetItems()
+					// tx 900 also carries a broken charge and two restock rows — different tables.
+					assert.Len(t, items, 1)
+					assert.Equal(t, uint64(21), items[0].GetBalanceChangeLogId())
+					assert.Equal(t, uint64(950), items[0].GetRecoveryTxId())
+					assert.Equal(t, uint64(77), items[0].GetRecoveryTxItemId())
+					assert.Nil(t, msg.GetBroken())
+				})
+
+				t.Run("found back is queryable by the recovery that produced it", func(t *testing.T) {
+					msg := get(&invoice_iface.GetBalanceChangeSourceRequest{
+						SourceType: &invoice_iface.GetBalanceChangeSourceRequest_FoundBack{
+							FoundBack: &invoice_iface.BalanceChangeFoundBackSourceType{
+								By: &invoice_iface.BalanceChangeFoundBackSourceType_RecoveryTxId{RecoveryTxId: 950},
+							},
+						},
+					})
+					items := msg.GetFoundBack().GetItems()
+					assert.Len(t, items, 1)
+					assert.Equal(t, uint64(900), items[0].GetProblemTxId())
+				})
+
 				t.Run("unknown source reports an empty list, not an error", func(t *testing.T) {
 					msg := get(&invoice_iface.GetBalanceChangeSourceRequest{
 						SourceType: &invoice_iface.GetBalanceChangeSourceRequest_Restock{
@@ -173,15 +210,16 @@ func TestGetBalanceChangeSource(t *testing.T) {
 					// that does not exist (777). Only ids that resolve to a source appear.
 					res, err := svc.GetBalanceChangeSourceByChangeIds(ctx, connect.NewRequest(&invoice_iface.GetBalanceChangeSourceByChangeIdsRequest{
 						TeamId:              3,
-						BalanceChangeLogIds: []uint64{1, 10, 20, 30, 3, 777},
+						BalanceChangeLogIds: []uint64{1, 10, 20, 21, 30, 3, 777},
 					}))
 					assert.NoError(t, err)
 					entries := res.Msg.GetEntries()
 
-					assert.Len(t, entries, 3)
+					assert.Len(t, entries, 4)
 					assert.Contains(t, entries, uint64(1))
 					assert.Contains(t, entries, uint64(10))
 					assert.Contains(t, entries, uint64(20))
+					assert.Contains(t, entries, uint64(21))
 					assert.NotContains(t, entries, uint64(30))  // no source row (adjustment)
 					assert.NotContains(t, entries, uint64(3))   // belongs to team 4
 					assert.NotContains(t, entries, uint64(777)) // does not exist
@@ -191,6 +229,7 @@ func TestGetBalanceChangeSource(t *testing.T) {
 					assert.Equal(t, uint64(77), entries[1].GetOrder().GetOrderItemId())
 					assert.Equal(t, uint64(900), entries[10].GetRestock().GetTxId())
 					assert.Equal(t, uint64(55), entries[20].GetBroken().GetTxItemId())
+					assert.Equal(t, uint64(950), entries[21].GetFoundBack().GetRecoveryTxId())
 				})
 
 				t.Run("by change ids: another team's leg is never resolved", func(t *testing.T) {

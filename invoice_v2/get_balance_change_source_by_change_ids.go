@@ -80,5 +80,17 @@ func (s *invoiceServiceImpl) GetBalanceChangeSourceByChangeIds(
 		}
 	}
 
+	var foundBackRows []invoice_models.BalanceChangeFoundBackSource
+	err = byOwned(db.Model(&invoice_models.BalanceChangeFoundBackSource{})).Find(&foundBackRows).Error
+	if err != nil {
+		return nil, err
+	}
+	for i := range foundBackRows {
+		row := &foundBackRows[i]
+		entryFor(row.BalanceChangeLogID).Source = &invoice_iface.BalanceChangeSourceEntry_FoundBack{
+			FoundBack: toFoundBackSourceItem(row),
+		}
+	}
+
 	return connect.NewResponse(&invoice_iface.GetBalanceChangeSourceByChangeIdsResponse{Entries: entries}), nil
 }

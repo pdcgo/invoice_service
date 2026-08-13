@@ -20,12 +20,13 @@ import (
 )
 
 const (
-	receivable   = invoice_iface.BalanceType_BALANCE_TYPE_RECEIVABLE
-	payable      = invoice_iface.BalanceType_BALANCE_TYPE_PAYABLE
-	productFee   = invoice_iface.BalanceChangeType_BALANCE_CHANGE_TYPE_PRODUCT_FEE
-	warehouseFee = invoice_iface.BalanceChangeType_BALANCE_CHANGE_TYPE_WAREHOUSE_FEE
-	codFee       = invoice_iface.BalanceChangeType_BALANCE_CHANGE_TYPE_COD_FEE
-	stockProblem = invoice_iface.BalanceChangeType_BALANCE_CHANGE_TYPE_STOCK_PROBLEM
+	receivable     = invoice_iface.BalanceType_BALANCE_TYPE_RECEIVABLE
+	payable        = invoice_iface.BalanceType_BALANCE_TYPE_PAYABLE
+	productFee     = invoice_iface.BalanceChangeType_BALANCE_CHANGE_TYPE_PRODUCT_FEE
+	warehouseFee   = invoice_iface.BalanceChangeType_BALANCE_CHANGE_TYPE_WAREHOUSE_FEE
+	codFee         = invoice_iface.BalanceChangeType_BALANCE_CHANGE_TYPE_COD_FEE
+	stockProblem   = invoice_iface.BalanceChangeType_BALANCE_CHANGE_TYPE_STOCK_PROBLEM
+	stockFoundBack = invoice_iface.BalanceChangeType_BALANCE_CHANGE_TYPE_STOCK_FOUND_BACK
 )
 
 // testInvItemProblem maps to the legacy `inv_item_problems` table (no shared
@@ -41,6 +42,18 @@ type testInvItemProblem struct {
 }
 
 func (testInvItemProblem) TableName() string { return "inv_item_problems" }
+
+// testInvResolution maps to the legacy `inv_resolutions` table (same reason as
+// testInvItemProblem) so the test can seed the link a recovery leaves behind: the inbound
+// transaction it creates (in_tx_id) back to the problem transaction it resolves (tx_id).
+type testInvResolution struct {
+	ID                uint `gorm:"primarykey"`
+	TxID              uint
+	InTxID            uint
+	InvResolutionType string
+}
+
+func (testInvResolution) TableName() string { return "inv_resolutions" }
 
 func TestInvoicePushHandler(t *testing.T) {
 	var scenario moretest_mock.DbScenario
@@ -227,6 +240,7 @@ func TestInvoicePushHandlerRestockCodFee(t *testing.T) {
 					&invoice_models.TeamBalance{},
 					&invoice_models.BalanceChangeLog{},
 					&invoice_models.TeamBalanceDailyLog{},
+					&invoice_models.BalanceChangeRestockSource{},
 					&invoice_models.InvoiceExactlyOnceLog{},
 				))
 
@@ -270,6 +284,17 @@ func TestInvoicePushHandlerRestockCodFee(t *testing.T) {
 				assert.NoError(t, db.Where("team_id = ? AND for_team_id = ?", uint64(9), uint64(1)).First(&codLog).Error)
 				assert.Equal(t, codFee, codLog.ChangeType)
 
+				// both legs are attributed to the restock transaction, with the charged
+				// team as the canonical party (same on either leg).
+				var codSources []invoice_models.BalanceChangeRestockSource
+				assert.NoError(t, db.Order("balance_change_log_id ASC").Find(&codSources).Error)
+				assert.Len(t, codSources, 2)
+				for _, src := range codSources {
+					assert.Equal(t, uint64(20), src.TxID)
+					assert.Equal(t, uint64(1), src.TeamID)
+					assert.Equal(t, uint64(9), src.WarehouseID)
+				}
+
 				t.Run("transaction without cod fee posts nothing", func(t *testing.T) {
 					assert.NoError(t, db.Create(&db_models.InvTransaction{ID: 21, TeamID: 1, WarehouseID: 9}).Error)
 					msg := event_source_mock.NewMockEvent(t, &warehouse_iface.StockEvent{
@@ -307,9 +332,12 @@ func TestInvoicePushHandlerStockProblem(t *testing.T) {
 					&db_models.Sku{},
 					&db_models.Product{},
 					&testInvItemProblem{},
+					&testInvResolution{},
 					&invoice_models.TeamBalance{},
 					&invoice_models.BalanceChangeLog{},
 					&invoice_models.TeamBalanceDailyLog{},
+					&invoice_models.BalanceChangeBrokenSource{},
+					&invoice_models.BalanceChangeFoundBackSource{},
 					&invoice_models.InvoiceExactlyOnceLog{},
 				))
 
@@ -360,15 +388,40 @@ func TestInvoicePushHandlerStockProblem(t *testing.T) {
 				assert.NoError(t, db.Where("team_id = ? AND for_team_id = ?", uint64(2), uint64(9)).First(&probLog).Error)
 				assert.Equal(t, stockProblem, probLog.ChangeType)
 
+				// both legs are attributed to the problem transaction and its line, with
+				// the product-owning team as the canonical party.
+				var probSources []invoice_models.BalanceChangeBrokenSource
+				assert.NoError(t, db.Order("balance_change_log_id ASC").Find(&probSources).Error)
+				assert.Len(t, probSources, 2)
+				for _, src := range probSources {
+					assert.Equal(t, uint64(30), src.TxID)
+					assert.Equal(t, uint64(50), src.TxItemID)
+					assert.Equal(t, uint64(2), src.TeamID)
+					assert.Equal(t, uint64(9), src.WarehouseID)
+				}
+
+				brokenSourceOf := func(logID uint64) (invoice_models.BalanceChangeBrokenSource, bool) {
+					var src invoice_models.BalanceChangeBrokenSource
+					res := db.Where("balance_change_log_id = ?", logID).Limit(1).Find(&src)
+					assert.NoError(t, res.Error)
+					return src, res.RowsAffected > 0
+				}
+				foundBackSourceOf := func(logID uint64) (invoice_models.BalanceChangeFoundBackSource, bool) {
+					var src invoice_models.BalanceChangeFoundBackSource
+					res := db.Where("balance_change_log_id = ?", logID).Limit(1).Find(&src)
+					assert.NoError(t, res.Error)
+					return src, res.RowsAffected > 0
+				}
 				logCount := func() int64 {
 					var n int64
 					assert.NoError(t, db.Model(&invoice_models.BalanceChangeLog{}).Count(&n).Error)
 					return n
 				}
-				// foundBack seeds the inbound transaction the legacy resolution creates for
-				// a recovery (its items carry count * the original problem price) and pushes
-				// the matching event.
-				foundBack := func(txID, itemID uint, count int) {
+				// foundBack seeds what the legacy resolution leaves behind for a recovery —
+				// an inbound transaction whose items carry count * the original problem
+				// price, plus the resolution row linking it to the problem transaction it
+				// resolves — then pushes the matching event.
+				foundBack := func(txID, itemID uint, count int, problemTxID uint) {
 					assert.NoError(t, db.Create(&db_models.InvTransaction{ID: txID, TeamID: 2, WarehouseID: 9}).Error)
 					assert.NoError(t, db.Create(&db_models.InvTxItem{
 						ID:               itemID,
@@ -377,6 +430,11 @@ func TestInvoicePushHandlerStockProblem(t *testing.T) {
 						Count:            count,
 						Price:            20,
 						Total:            float64(count) * 20,
+					}).Error)
+					assert.NoError(t, db.Create(&testInvResolution{
+						TxID:              problemTxID,
+						InTxID:            txID,
+						InvResolutionType: "founded",
 					}).Error)
 
 					msg := event_source_mock.NewMockEvent(t, &warehouse_iface.StockEvent{
@@ -390,7 +448,7 @@ func TestInvoicePushHandlerStockProblem(t *testing.T) {
 
 				t.Run("found back credits the recovered units", func(t *testing.T) {
 					// 1 of the 2 lost units turns up: 20 of the 40 debt is given back.
-					foundBack(31, 60, 1)
+					foundBack(31, 60, 1, 30)
 
 					rcv, _ := balanceOf(2, 9, receivable)
 					assert.Equal(t, float64(20), rcv.Balance)
@@ -400,14 +458,28 @@ func TestInvoicePushHandlerStockProblem(t *testing.T) {
 
 					var fbLog invoice_models.BalanceChangeLog
 					assert.NoError(t, db.Where("team_id = ? AND for_team_id = ?", uint64(9), uint64(2)).Order("id desc").First(&fbLog).Error)
-					assert.Equal(t, stockProblem, fbLog.ChangeType)
+					assert.Equal(t, stockFoundBack, fbLog.ChangeType)
 					assert.Equal(t, float64(20), fbLog.ChangeAmount)
+
+					// a credit is a found-back source, not a broken one: it points back at
+					// the PROBLEM transaction so charge and credit join and net out, and
+					// carries the recovery's own inbound transaction and line alongside.
+					_, isBroken := brokenSourceOf(fbLog.ID)
+					assert.False(t, isBroken)
+
+					src, ok := foundBackSourceOf(fbLog.ID)
+					assert.True(t, ok)
+					assert.Equal(t, uint64(30), src.ProblemTxID)
+					assert.Equal(t, uint64(31), src.RecoveryTxID)
+					assert.Equal(t, uint64(60), src.RecoveryTxItemID)
+					assert.Equal(t, uint64(2), src.TeamID)
+					assert.Equal(t, uint64(9), src.WarehouseID)
 				})
 
 				t.Run("found back beyond the outstanding debt is capped", func(t *testing.T) {
 					// 3 units recovered (worth 60) but only 20 is still owed — the legacy
 					// resolution also recovers problem types this ledger never charged.
-					foundBack(32, 61, 3)
+					foundBack(32, 61, 3, 30)
 
 					rcv, _ := balanceOf(2, 9, receivable)
 					assert.Equal(t, float64(0), rcv.Balance)
@@ -417,11 +489,127 @@ func TestInvoicePushHandlerStockProblem(t *testing.T) {
 				})
 
 				t.Run("found back with nothing outstanding posts nothing", func(t *testing.T) {
-					foundBack(33, 62, 1)
+					foundBack(33, 62, 1, 30)
 
 					rcv, _ := balanceOf(2, 9, receivable)
 					assert.Equal(t, float64(0), rcv.Balance)
 					assert.Equal(t, int64(6), logCount())
+				})
+			})
+		},
+	)
+}
+
+// TestInvoicePushHandlerFoundBackScope covers what the credit is allowed to draw from: a
+// recovery settles the debt of the problem transactions it actually resolves, and only
+// falls back to the pair's whole balance when those transactions carry no attribution yet
+// (legs posted before source rows existed).
+func TestInvoicePushHandlerFoundBackScope(t *testing.T) {
+	var scenario moretest_mock.DbScenario
+
+	moretest.Suite(t, "invoice push handler found back scope",
+		moretest.SetupListFunc{
+			moretest_mock.MockPostgresDatabase(&scenario),
+		},
+		func(t *testing.T) {
+			scenario(t, func(db *gorm.DB) {
+				assert.NoError(t, db.AutoMigrate(
+					&db_models.InvTransaction{},
+					&db_models.InvTxItem{},
+					&db_models.Sku{},
+					&db_models.Product{},
+					&testInvItemProblem{},
+					&testInvResolution{},
+					&invoice_models.TeamBalance{},
+					&invoice_models.BalanceChangeLog{},
+					&invoice_models.TeamBalanceDailyLog{},
+					&invoice_models.BalanceChangeBrokenSource{},
+					&invoice_models.BalanceChangeFoundBackSource{},
+					&invoice_models.InvoiceExactlyOnceLog{},
+				))
+
+				assert.NoError(t, db.Create(&db_models.Product{ID: 5, Name: "X"}).Error)
+				assert.NoError(t, db.Create(&db_models.Sku{ID: "sku1", TeamID: 2, ProductID: 5}).Error)
+
+				// two independent problems at warehouse 9 against product team 2:
+				// tx 30 loses 2 units (40), tx 40 loses 1 unit (20) — 60 owed in total.
+				assert.NoError(t, db.Create(&db_models.InvTransaction{ID: 30, WarehouseID: 9}).Error)
+				assert.NoError(t, db.Create(&db_models.InvTransaction{ID: 40, WarehouseID: 9}).Error)
+				assert.NoError(t, db.Create(&db_models.InvTxItem{ID: 50, SkuID: "sku1", Count: 5, Price: 20, Total: 100}).Error)
+				assert.NoError(t, db.Create(&db_models.InvTxItem{ID: 52, SkuID: "sku1", Count: 5, Price: 20, Total: 100}).Error)
+				assert.NoError(t, db.Create(&testInvItemProblem{TxID: 30, TxItemID: 50, ProblemType: "lost_w", Count: 2}).Error)
+				assert.NoError(t, db.Create(&testInvItemProblem{TxID: 40, TxItemID: 52, ProblemType: "lost_w", Count: 1}).Error)
+
+				projectCfg := &san_config.ProjectConfig{ProjectID: "test"}
+				handler := invoice_service.NewInvoicePushHandler(db, projectCfg)
+
+				balanceOf := func(teamID, forTeamID uint64, bt invoice_iface.BalanceType) invoice_models.TeamBalance {
+					var b invoice_models.TeamBalance
+					res := db.Where("team_id = ? AND for_team_id = ? AND balance_type = ?", teamID, forTeamID, bt).Limit(1).Find(&b)
+					assert.NoError(t, res.Error)
+					return b
+				}
+				push := func(event *warehouse_iface.StockEvent) {
+					msg := event_source_mock.NewMockEvent(t, event)
+					msg.Subscription = projectCfg.PubsubSubscriberPath("invoice-stock-sub")
+					assert.NoError(t, handler(t.Context(), msg))
+				}
+				problem := func(txID uint64) {
+					push(&warehouse_iface.StockEvent{
+						Data: &warehouse_iface.StockEvent_StockProblem{
+							StockProblem: &warehouse_iface.StockProblem{TransactionId: txID},
+						},
+					})
+				}
+				// foundBack recovers `count` units and resolves exactly one problem tx.
+				foundBack := func(txID, itemID uint, count int, problemTxID uint) {
+					assert.NoError(t, db.Create(&db_models.InvTransaction{ID: txID, TeamID: 2, WarehouseID: 9}).Error)
+					assert.NoError(t, db.Create(&db_models.InvTxItem{
+						ID:               itemID,
+						InvTransactionID: txID,
+						SkuID:            "sku1",
+						Count:            count,
+						Price:            20,
+						Total:            float64(count) * 20,
+					}).Error)
+					assert.NoError(t, db.Create(&testInvResolution{
+						TxID:              problemTxID,
+						InTxID:            txID,
+						InvResolutionType: "founded",
+					}).Error)
+					push(&warehouse_iface.StockEvent{
+						Data: &warehouse_iface.StockEvent_StockFoundBack{
+							StockFoundBack: &warehouse_iface.StockFoundBack{TransactionId: uint64(txID)},
+						},
+					})
+				}
+
+				problem(30)
+				problem(40)
+				assert.Equal(t, float64(60), balanceOf(2, 9, receivable).Balance)
+
+				t.Run("credit cannot reach another transaction's debt", func(t *testing.T) {
+					// 3 units recovered (worth 60) resolving ONLY tx 40, which owes 20.
+					// A pair-wide cap would have wiped all 60; scoping leaves tx 30's 40.
+					foundBack(41, 60, 3, 40)
+
+					assert.Equal(t, float64(40), balanceOf(2, 9, receivable).Balance)
+					assert.Equal(t, float64(-40), balanceOf(9, 2, payable).Balance)
+				})
+
+				t.Run("unattributed debt falls back to the pair balance", func(t *testing.T) {
+					// simulate legs posted before attribution existed.
+					assert.NoError(t, db.
+						Where("tx_id = ?", uint64(30)).
+						Delete(&invoice_models.BalanceChangeBrokenSource{}).
+						Error)
+
+					// 3 units recovered (worth 60) resolving tx 30, which has no
+					// attribution left — the whole remaining 40 is creditable.
+					foundBack(42, 61, 3, 30)
+
+					assert.Equal(t, float64(0), balanceOf(2, 9, receivable).Balance)
+					assert.Equal(t, float64(0), balanceOf(9, 2, payable).Balance)
 				})
 			})
 		},
