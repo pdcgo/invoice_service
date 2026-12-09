@@ -75,6 +75,9 @@ func NewInvoicePushHandler(
 				case *warehouse_iface.StockEvent_RestockAccepted:
 					ra := data.RestockAccepted
 					return postCodFeeBalance(tx, float64(ra.TransactionId), time.Now())
+				case *warehouse_iface.StockEvent_ReturnAccepted:
+					ra := data.ReturnAccepted
+					return postCodFeeBalance(tx, float64(ra.TransactionId), time.Now())
 				case *warehouse_iface.StockEvent_StockProblem:
 					sp := data.StockProblem
 					return postProblemStockBalance(tx, sp.TransactionId, time.Now())
